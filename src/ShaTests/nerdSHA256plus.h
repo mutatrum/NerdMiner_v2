@@ -25,12 +25,24 @@ struct nerdSHA256_context {
 };
 
 /* Calculate midstate */
-IRAM_ATTR void nerd_mids(uint32_t* digest, const uint8_t* dataIn);
+void nerd_mids(uint32_t* digest, const uint8_t* dataIn);
 
-IRAM_ATTR bool nerd_sha256d(nerdSHA256_context* midstate, const uint8_t* dataIn, uint8_t* doubleHash);
+bool nerd_sha256d(nerdSHA256_context* midstate, const uint8_t* dataIn, uint8_t* doubleHash);
 
-IRAM_ATTR void nerd_sha256_bake(const uint32_t* digest, const uint8_t* dataIn, uint32_t* bake);  //15 words
+void nerd_sha256_bake(const uint32_t* digest, const uint8_t* dataIn, uint32_t* bake);  //15 words
 IRAM_ATTR bool nerd_sha256d_baked(const uint32_t* digest, const uint8_t* dataIn, const uint32_t* bake, uint8_t* doubleHash);
+// The C kernel only needs IRAM where it is the hot path; on Xtensa the assembly
+// kernel is, and the C one is just the fallback and the self-test reference.
+#if defined(__XTENSA__)
+#define NERD_SHA_C_KERNEL_ATTR
+#else
+#define NERD_SHA_C_KERNEL_ATTR IRAM_ATTR
+#endif
+NERD_SHA_C_KERNEL_ATTR bool nerd_sha256d_baked_nonce(const uint32_t* digest, uint32_t nonce, const uint32_t* bake, uint8_t* doubleHash);
+NERD_SHA_C_KERNEL_ATTR bool nerd_sha256d_baked_be(const uint32_t* digest, uint32_t nonce_be, const uint32_t* bake, uint8_t* doubleHash);
+#if defined(__XTENSA__)
+extern "C" IRAM_ATTR bool nerd_sha256d_baked_be_asm(const uint32_t* digest, uint32_t nonce_be, const uint32_t* bake, uint8_t* doubleHash);
+#endif
 
 void ByteReverseWords(uint32_t* out, const uint32_t* in, uint32_t byteCount);
 

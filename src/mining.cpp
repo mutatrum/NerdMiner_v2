@@ -14,10 +14,9 @@
 #include "timeconst.h"
 #include "drivers/displays/display.h"
 #include "drivers/storage/storage.h"
+#include <atomic>
 #include <mutex>
-#include <list>
 #include <map>
-#include "mbedtls/sha256.h"
 #include "i2c_master.h"
 
 //10 Jobs per second
@@ -153,46 +152,49 @@ bool checkPoolInactivity(unsigned int keepAliveTime, unsigned long inactivityTim
   return false;
 }
 
-struct JobRequest
+struct SharedJob
 {
   uint32_t id;
-  uint32_t nonce_start;
-  uint32_t nonce_count;
   double difficulty;
   uint8_t sha_buffer[128];
-  uint32_t midstate[8];
+  #if defined(CONFIG_IDF_TARGET_ESP32)
+  uint8_t sha_buffer_swap[128];
+  #endif
+  uint32_t sw_midstate[8];
+  uint32_t hw_midstate[8];
   uint32_t bake[16];
+  std::atomic<uint32_t> nonce_cursor;
 };
 
-struct JobResult
+struct ShareCandidate
 {
   uint32_t id;
   uint32_t nonce;
-  uint32_t nonce_count;
   double difficulty;
   uint8_t hash[32];
 };
 
-static std::mutex s_job_mutex;
-std::list<std::shared_ptr<JobRequest>> s_job_request_list_sw;
-#ifdef HARDWARE_SHA265
-std::list<std::shared_ptr<JobRequest>> s_job_request_list_hw;
-#endif
-std::list<std::shared_ptr<JobResult>> s_job_result_list;
+static SharedJob s_jobs[4];
+static std::atomic<uint32_t> s_active_job_id{0xFFFFFFFFu};
+static std::atomic<uint32_t> s_pending_hashes{0};
 static volatile uint8_t s_working_current_job_id = 0xFF;
 
-static void JobPush(std::list<std::shared_ptr<JobRequest>> &job_list,  uint32_t id, uint32_t nonce_start, uint32_t nonce_count, double difficulty,
-                    const uint8_t* sha_buffer, const uint32_t* midstate, const uint32_t* bake)
+// Fixed-size queue for rare share candidates (no heap allocation in worker hot path)
+static std::mutex s_share_mutex;
+static ShareCandidate s_share_queue[16];
+static uint8_t s_share_count = 0;
+
+static inline void SharePush(uint32_t id, uint32_t nonce, double difficulty, const uint8_t *hash)
 {
-  std::shared_ptr<JobRequest> job = std::make_shared<JobRequest>();
-  job->id = id;
-  job->nonce_start = nonce_start;
-  job->nonce_count = nonce_count;
-  job->difficulty = difficulty;
-  memcpy(job->sha_buffer, sha_buffer, sizeof(job->sha_buffer));
-  memcpy(job->midstate, midstate, sizeof(job->midstate));
-  memcpy(job->bake, bake, sizeof(job->bake));
-  job_list.push_back(job);
+  std::lock_guard<std::mutex> lock(s_share_mutex);
+  if (s_share_count < 16)
+  {
+    ShareCandidate &c = s_share_queue[s_share_count++];
+    c.id = id;
+    c.nonce = nonce;
+    c.difficulty = difficulty;
+    memcpy(c.hash, hash, 32);
+  }
 }
 
 struct Submition
@@ -204,15 +206,12 @@ struct Submition
 
 static void MiningJobStop(uint32_t &job_pool, std::map<uint32_t, std::shared_ptr<Submition>> & submition_map)
 {
-  {
-    std::lock_guard<std::mutex> lock(s_job_mutex);
-    s_job_result_list.clear();
-    s_job_request_list_sw.clear();
-    #ifdef HARDWARE_SHA265
-    s_job_request_list_hw.clear();
-    #endif
-  }
+  s_active_job_id.store(0xFFFFFFFFu, std::memory_order_release);
   s_working_current_job_id = 0xFF;
+  {
+    std::lock_guard<std::mutex> lock(s_share_mutex);
+    s_share_count = 0;
+  }
   job_pool = 0xFFFFFFFF;
   submition_map.clear();
 }
@@ -406,21 +405,14 @@ void runStratumWorker(void *name) {
     // Stratum Local (MiningJob): the caller has already written the 80-byte
     // header and the network target into mMiner.
     auto startNewJob = [&]() {
-      {
-        std::lock_guard<std::mutex> lock(s_job_mutex);
-        s_job_request_list_sw.clear();
-        #ifdef HARDWARE_SHA265
-        s_job_request_list_hw.clear();
-        #endif
-      }
       //Increse templates readed
       templates++;
       job_pool++;
-      s_working_current_job_id = job_pool & 0xFF; //Terminate current job in thread
 
       last_job_time = millis();
       mLastTXtoPool = last_job_time;
 
+      hashes += s_pending_hashes.exchange(0, std::memory_order_relaxed);
       uint32_t mh = hashes/1000000;
       Mhashes += mh;
       hashes -= mh*1000000;
@@ -435,10 +427,9 @@ void runStratumWorker(void *name) {
 
       #ifdef HARDWARE_SHA265
       #if defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3)
-        esp_sha_acquire_hardware();
-        sha_hal_hash_block(SHA2_256,  mMiner.bytearray_blockheader, 64/4, true);
-        sha_hal_read_digest(SHA2_256, hw_midstate);
-        esp_sha_release_hardware();
+        // Compute HW midstate directly from SW midstate (avoids blocking on esp_sha_acquire_hardware)
+        for (int i = 0; i < 8; ++i)
+          hw_midstate[i] = __builtin_bswap32(diget_mid[i]);
       #endif
       #endif
 
@@ -457,34 +448,23 @@ void runStratumWorker(void *name) {
         #endif
           nonce_pool = 0xDA54E700;  //nonce 0x00000000 is not possible, start from some random nonce
       #endif
-      
 
-      {
-        std::lock_guard<std::mutex> lock(s_job_mutex);
-        for (int i = 0; i < 4; ++ i)
-        {
-          #if 1
-          JobPush( s_job_request_list_sw, job_pool, nonce_pool, NONCE_PER_JOB_SW, currentPoolDifficulty, mMiner.bytearray_blockheader, diget_mid, bake);
-          #ifdef RANDOM_NONCE
-          nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-          #else
-          nonce_pool += NONCE_PER_JOB_SW;
-          #endif
-          #endif
-          #ifdef HARDWARE_SHA265
-            #if defined(CONFIG_IDF_TARGET_ESP32)
-              JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, sha_buffer_swap, hw_midstate, bake);
-            #else
-              JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, mMiner.bytearray_blockheader, hw_midstate, bake);
-            #endif
-          #ifdef RANDOM_NONCE
-          nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-          #else
-          nonce_pool += NONCE_PER_JOB_HW;
-          #endif
-          #endif
-        }
-      }
+      // Publish into inactive slot, then atomically flip active job ID
+      SharedJob &slot = s_jobs[job_pool & 3];
+      slot.id = job_pool;
+      slot.difficulty = currentPoolDifficulty;
+      memcpy(slot.sha_buffer, mMiner.bytearray_blockheader, sizeof(slot.sha_buffer));
+      #if defined(CONFIG_IDF_TARGET_ESP32)
+      memcpy(slot.sha_buffer_swap, sha_buffer_swap, sizeof(slot.sha_buffer_swap));
+      #endif
+      memcpy(slot.sw_midstate, diget_mid, sizeof(slot.sw_midstate));
+      memcpy(slot.hw_midstate, hw_midstate, sizeof(slot.hw_midstate));
+      memcpy(slot.bake, bake, sizeof(slot.bake));
+      slot.nonce_cursor.store(nonce_pool, std::memory_order_relaxed);
+
+      s_active_job_id.store(job_pool, std::memory_order_release);
+      s_working_current_job_id = job_pool & 0xFF; //Terminate current job in worker threads
+
       #ifdef I2C_SLAVE
       //Nonce for nonce_pool starts from 0x10000000
       //For i2c slave we give nonces from 0x20000000, that is 0x10000000 nonces per slave
@@ -514,12 +494,8 @@ void runStratumWorker(void *name) {
       }
       else if ((events & SL_EVENT_TARGET) && !(events & SL_EVENT_STOP) && job_pool != 0xFFFFFFFF)
       {
-        // Apply updated share target to already-queued work chunks immediately.
-        std::lock_guard<std::mutex> lock(s_job_mutex);
-        for (auto& j : s_job_request_list_sw) j->difficulty = currentPoolDifficulty;
-        #ifdef HARDWARE_SHA265
-        for (auto& j : s_job_request_list_hw) j->difficulty = currentPoolDifficulty;
-        #endif
+        // Apply updated share target to active shared job immediately.
+        s_jobs[job_pool & 3].difficulty = currentPoolDifficulty;
       }
     }
 
@@ -579,7 +555,8 @@ void runStratumWorker(void *name) {
       }
     }
 
-    std::list<std::shared_ptr<JobResult>> job_result_list;
+    ShareCandidate local_shares[16];
+    uint8_t local_share_count = 0;
     #ifdef I2C_SLAVE
     if (i2c_slave_vector.empty() || job_pool == 0xFFFFFFFF)
     {
@@ -592,22 +569,20 @@ void runStratumWorker(void *name) {
       uint32_t nonces_done = 0;
       std::vector<uint32_t> nonce_vector = i2c_harvest_slaves(i2c_slave_vector, job_pool & 0xFF, nonces_done);
       hashes += nonces_done;
-      for (size_t n = 0; n < nonce_vector.size(); ++n)
+      for (size_t n = 0; n < nonce_vector.size() && local_share_count < 16; ++n)
       {
-        std::shared_ptr<JobResult> result = std::make_shared<JobResult>();
+        uint8_t h[32];
         ((uint32_t*)(mMiner.bytearray_blockheader+64+12))[0] = nonce_vector[n];
-        if (nerd_sha256d_baked(diget_mid, mMiner.bytearray_blockheader+64, bake, result->hash))
+        if (nerd_sha256d_baked(diget_mid, mMiner.bytearray_blockheader+64, bake, h))
         {
-          result->id = job_pool;
-          result->nonce = nonce_vector[n];
-          result->nonce_count = 0;
-          result->difficulty = diff_from_target(result->hash);
-          job_result_list.push_back(result);
+          ShareCandidate &c = local_shares[local_share_count++];
+          c.id = job_pool;
+          c.nonce = nonce_vector[n];
+          c.difficulty = diff_from_target(h);
+          memcpy(c.hash, h, 32);
         }
       }
       uint32_t time_end = millis();
-      //if (nonces_done > 16384)
-        //Serial.printf("Harvest slaves in %dms hashes=%d\n", time_end - time_start, nonces_done);
       if (time_end > time_start)
       {
         uint32_t elapsed = time_end - time_start;
@@ -620,78 +595,49 @@ void runStratumWorker(void *name) {
     vTaskDelay(50 / portTICK_PERIOD_MS); //Small delay
     #endif
 
-    
+    // Drain lock-free hash counter and any candidate shares
+    hashes += s_pending_hashes.exchange(0, std::memory_order_relaxed);
     if (job_pool != 0xFFFFFFFF)
     {
-      std::lock_guard<std::mutex> lock(s_job_mutex);
-      job_result_list.insert(job_result_list.end(), s_job_result_list.begin(), s_job_result_list.end());
-      s_job_result_list.clear();
-
-#if 1
-      while (s_job_request_list_sw.size() < 4)
-      {
-        JobPush( s_job_request_list_sw, job_pool, nonce_pool, NONCE_PER_JOB_SW, currentPoolDifficulty, mMiner.bytearray_blockheader, diget_mid, bake);
-        #ifdef RANDOM_NONCE
-        nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-        #else
-        nonce_pool += NONCE_PER_JOB_SW;
-        #endif
-      }
-#endif
-
-      #ifdef HARDWARE_SHA265
-      while (s_job_request_list_hw.size() < 4)
-      {
-        #if defined(CONFIG_IDF_TARGET_ESP32)
-          JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, sha_buffer_swap, hw_midstate, bake);
-        #else
-          JobPush( s_job_request_list_hw, job_pool, nonce_pool, NONCE_PER_JOB_HW, currentPoolDifficulty, mMiner.bytearray_blockheader, hw_midstate, bake);
-        #endif
-        #ifdef RANDOM_NONCE
-        nonce_pool = RandomGet() & RANDOM_NONCE_MASK;
-        #else
-        nonce_pool += NONCE_PER_JOB_HW;
-        #endif
-      }
-      #endif
+      std::lock_guard<std::mutex> lock(s_share_mutex);
+      for (uint8_t i = 0; i < s_share_count && local_share_count < 16; ++i)
+        local_shares[local_share_count++] = s_share_queue[i];
+      s_share_count = 0;
     }
 
-    while (!job_result_list.empty())
+    for (uint8_t si = 0; si < local_share_count; ++si)
     {
-      std::shared_ptr<JobResult> res = job_result_list.front();
-      job_result_list.pop_front();
-
-      hashes += res->nonce_count;
-      if (res->difficulty > currentPoolDifficulty && job_pool == res->id && res->nonce != 0xFFFFFFFF)
+      const ShareCandidate &res = local_shares[si];
+      if (res.difficulty > currentPoolDifficulty && job_pool == res.id && res.nonce != 0xFFFFFFFF)
       {
         if (!client.connected())
           break;
         if (useStratumLocal)
         {
           // Exact 256-bit check: the double comparison above can round up.
-          if (sl_hash_meets_target(res->hash) && sl_submit(client, res->nonce, res->hash, res->difficulty))
+          if (sl_hash_meets_target(res.hash) && sl_submit(client, res.nonce, res.hash, res.difficulty))
           {
-            Serial.print("   - SL share diff: "); Serial.println(res->difficulty,12);
+            Serial.print("   - SL share diff: "); Serial.println(res.difficulty,12);
             mLastTXtoPool = millis();
           }
           continue;
         }
         unsigned long sumbit_id = 0;
-        tx_mining_submit(client, mWorker, mJob, res->nonce, sumbit_id);
-        Serial.print("   - Current diff share: "); Serial.println(res->difficulty,12);
+        tx_mining_submit(client, mWorker, mJob, res.nonce, sumbit_id);
+        Serial.print("   - Current diff share: "); Serial.println(res.difficulty,12);
         Serial.print("   - Current pool diff : "); Serial.println(currentPoolDifficulty,12);
         Serial.print("   - TX SHARE: ");
         for (size_t i = 0; i < 32; i++)
-            Serial.printf("%02x", res->hash[i]);
+            Serial.printf("%02x", res.hash[i]);
         Serial.println("");
         mLastTXtoPool = millis();
 
         std::shared_ptr<Submition> submition = std::make_shared<Submition>();
-        submition->diff = res->difficulty;
-        submition->is32bit = (res->hash[29] == 0 && res->hash[28] == 0);
+        submition->diff = res.difficulty;
+        submition->is32bit = (res.hash[29] == 0 && res.hash[28] == 0);
         if (submition->is32bit)
         {
-          submition->isValid = checkValid(res->hash, mMiner.bytearray_target);
+          submition->isValid = checkValid((unsigned char*)res.hash, mMiner.bytearray_target);
         } else
           submition->isValid = false;
 
@@ -705,60 +651,143 @@ void runStratumWorker(void *name) {
 
 //////////////////THREAD CALLS///////////////////
 
-void minerWorkerSw(void * task_id)
+// Known-answer self-test of the software kernels, shared by all targets
+// Known-answer test: header byte i = i * 37 + 11, nonces [0x1000, 0x1000 + 262144).
+// Candidates (digest bytes 30..31 zero) computed offline with Python hashlib.
+static const uint32_t kKatFirst = 0x1000;
+static const uint32_t kKatCount = 262144;
+static const uint32_t kKatNonces[] = {0x642c, 0x66ce, 0x731b, 0x7697, 0x1478f, 0x3b890, 0x3e752};
+static const uint8_t kKatHash0[32] = {
+    0xcb, 0xfd, 0x15, 0x2e, 0x83, 0x60, 0x82, 0x9d, 0x01, 0xa3, 0xa8, 0xcd, 0xef, 0x06, 0xd7, 0x59,
+    0x46, 0xda, 0x5c, 0xc3, 0x73, 0xab, 0x9f, 0x11, 0xb7, 0x6d, 0xe0, 0xbb, 0xa7, 0x2a, 0x00, 0x00};
+
+struct KatJob
+{
+  uint32_t sw_mid[8];
+  uint32_t hw_mid[8];
+  uint32_t bake[16];
+  uint32_t hdr[3];
+};
+
+static void kat_prepare(KatJob &k)
+{
+  uint8_t buf[128];
+  for (int i = 0; i < 80; ++i)
+    buf[i] = (uint8_t)(i * 37 + 11);
+  memset(buf + 80, 0, 128 - 80);
+  buf[80] = 0x80;
+  buf[126] = 0x02;
+  buf[127] = 0x80;
+  nerd_mids(k.sw_mid, buf);
+  nerd_sha256_bake(k.sw_mid, buf + 64, k.bake);
+  for (int i = 0; i < 8; ++i)
+    k.hw_mid[i] = __builtin_bswap32(k.sw_mid[i]);
+  memcpy(k.hdr, buf + 64, sizeof(k.hdr));
+}
+
+typedef bool (*sw_kernel_t)(const uint32_t *digest, uint32_t nonce_be, const uint32_t *bake, uint8_t *doubleHash);
+
+// Checks a SW kernel on the KAT candidates and their non-candidate neighbours against
+// the C reference, and the C reference itself against the offline (hashlib) answers.
+static bool sw_selftest(const KatJob &k, sw_kernel_t kernel)
+{
+  uint8_t h_kernel[32], h_ref[32];
+  for (size_t i = 0; i < sizeof(kKatNonces) / sizeof(kKatNonces[0]); ++i)
+  {
+    for (uint32_t d = 0; d < 2; ++d)
+    {
+      uint32_t n = kKatNonces[i] + d; // candidate, then a non-candidate neighbour
+      bool ref = nerd_sha256d_baked_nonce(k.sw_mid, n, k.bake, h_ref);
+      bool got = kernel(k.sw_mid, __builtin_bswap32(n), k.bake, h_kernel);
+      if (ref != (d == 0) || got != ref || (ref && memcmp(h_ref, h_kernel, 32) != 0))
+        return false;
+      if (i == 0 && d == 0 && memcmp(h_ref, kKatHash0, 32) != 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+// Picks the fastest SW kernel that passes the self-test (run once, by whichever
+// SW worker starts first).
+static sw_kernel_t sw_select_kernel()
+{
+  static std::atomic<sw_kernel_t> s_kernel{nullptr};
+  static std::mutex s_select_mutex;
+  std::lock_guard<std::mutex> lock(s_select_mutex);
+  sw_kernel_t k = s_kernel.load();
+  if (k)
+    return k;
+  KatJob kat;
+  kat_prepare(kat);
+#if defined(__XTENSA__)
+  if (sw_selftest(kat, nerd_sha256d_baked_be_asm))
+  {
+    Serial.println("[SELFTEST] SW kernel: assembly pass");
+    k = nerd_sha256d_baked_be_asm;
+  }
+  else
+#endif
+  {
+    bool ok = sw_selftest(kat, nerd_sha256d_baked_be);
+    Serial.printf("[SELFTEST] SW kernel: C %s\n", ok ? "pass" : "FAIL (hashes may be wrong)");
+    k = nerd_sha256d_baked_be;
+  }
+  s_kernel.store(k);
+  return k;
+}
+
+IRAM_ATTR __attribute__((optimize("O3"))) void minerWorkerSw(void * task_id)
 {
   unsigned int miner_id = (uint32_t)task_id;
   Serial.printf("[MINER] %d Started minerWorkerSw Task!\n", miner_id);
+  const sw_kernel_t kernel = sw_select_kernel();
 
-  std::shared_ptr<JobRequest> job;
-  std::shared_ptr<JobResult> result;
   uint8_t hash[32];
+  uint32_t midstate[8];
+  uint32_t bake[16];
   uint32_t wdt_counter = 0;
+
   while (1)
   {
+    uint32_t jid = s_active_job_id.load(std::memory_order_acquire);
+    if (jid != 0xFFFFFFFFu)
     {
-      std::lock_guard<std::mutex> lock(s_job_mutex);
-      if (result)
-      {
-        if (s_job_result_list.size() < 16)
-          s_job_result_list.push_back(result);
-        result.reset();
-      }
-      if (!s_job_request_list_sw.empty())
-      {
-        job = s_job_request_list_sw.front();
-        s_job_request_list_sw.pop_front();
-      } else
-        job.reset();
-    }
-    if (job)
-    {
-      result = std::make_shared<JobResult>();
-      result->difficulty = job->difficulty;
-      result->nonce = 0xFFFFFFFF;
-      result->id = job->id;
-      result->nonce_count = job->nonce_count;
-      uint8_t job_in_work = job->id & 0xFF;
-      for (uint32_t n = 0; n < job->nonce_count; ++n)
-      {
-        ((uint32_t*)(job->sha_buffer+64+12))[0] = job->nonce_start+n;
-        if (nerd_sha256d_baked(job->midstate, job->sha_buffer+64, job->bake, hash))
-        {
-          double diff_hash = diff_from_target(hash);
-          if (diff_hash > result->difficulty)
-          {
-            result->difficulty = diff_hash;
-            result->nonce = job->nonce_start+n;
-            memcpy(result->hash, hash, 32);
-          }
-        }
+      SharedJob &slot = s_jobs[jid & 3];
+      uint32_t nonce_start = slot.nonce_cursor.fetch_add(NONCE_PER_JOB_SW, std::memory_order_relaxed);
+      memcpy(midstate, slot.sw_midstate, sizeof(midstate));
+      memcpy(bake, slot.bake, sizeof(bake));
+      if (s_active_job_id.load(std::memory_order_acquire) != jid)
+        continue;
 
-        if ( (uint16_t)(n & 0xFF) == 0 &&s_working_current_job_id != job_in_work)
-        {
-          result->nonce_count = n+1;
+      uint8_t job_in_work = jid & 0xFF;
+      uint32_t done = 0;
+
+      // Iterate in 256-nonce blocks so the inner loop increments big-endian nonce
+      // with a single ADD (zero __bswapsi2 calls) and checks job-abort once per 256 nonces.
+      for (uint32_t base = 0; base < NONCE_PER_JOB_SW; base += 256)
+      {
+        if (unlikely(s_working_current_job_id != job_in_work))
           break;
+        uint32_t block_start = nonce_start + base;
+        bool aligned = likely((block_start & 0xFFu) == 0);
+        uint32_t nonce_be = __builtin_bswap32(block_start);
+        for (uint32_t lo = 0; lo < 256; ++lo)
+        {
+          if (unlikely(kernel(midstate, nonce_be, bake, hash)))
+          {
+            // Report every share above the target, not just the best per chunk
+            double diff_hash = diff_from_target(hash);
+            if (diff_hash > slot.difficulty)
+              SharePush(jid, block_start + lo, diff_hash, hash);
+          }
+          nonce_be = aligned ? nonce_be + 0x01000000u : __builtin_bswap32(block_start + lo + 1);
         }
+        done += 256;
       }
+
+      if (done > 0)
+        s_pending_hashes.fetch_add(done, std::memory_order_relaxed);
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
 
@@ -775,129 +804,321 @@ void minerWorkerSw(void * task_id)
 
 #if defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3)
 
-static inline void nerd_sha_ll_fill_text_block_sha256(const void *input_text, uint32_t nonce)
-{
-    uint32_t *data_words = (uint32_t *)input_text;
-    uint32_t *reg_addr_buf = (uint32_t *)(SHA_TEXT_BASE);
-
-    REG_WRITE(&reg_addr_buf[0], data_words[0]);
-    REG_WRITE(&reg_addr_buf[1], data_words[1]);
-    REG_WRITE(&reg_addr_buf[2], data_words[2]);
-#if 0
-    REG_WRITE(&reg_addr_buf[3], nonce);
-    //REG_WRITE(&reg_addr_buf[3], data_words[3]);    
-    REG_WRITE(&reg_addr_buf[4], data_words[4]);
-    REG_WRITE(&reg_addr_buf[5], data_words[5]);
-    REG_WRITE(&reg_addr_buf[6], data_words[6]);
-    REG_WRITE(&reg_addr_buf[7], data_words[7]);
-    REG_WRITE(&reg_addr_buf[8], data_words[8]);
-    REG_WRITE(&reg_addr_buf[9], data_words[9]);
-    REG_WRITE(&reg_addr_buf[10], data_words[10]);
-    REG_WRITE(&reg_addr_buf[11], data_words[11]);
-    REG_WRITE(&reg_addr_buf[12], data_words[12]);
-    REG_WRITE(&reg_addr_buf[13], data_words[13]);
-    REG_WRITE(&reg_addr_buf[14], data_words[14]);
-    REG_WRITE(&reg_addr_buf[15], data_words[15]);
-#else
-    REG_WRITE(&reg_addr_buf[3], nonce);
-    REG_WRITE(&reg_addr_buf[4], 0x00000080);
-    REG_WRITE(&reg_addr_buf[5], 0x00000000);
-    REG_WRITE(&reg_addr_buf[6], 0x00000000);
-    REG_WRITE(&reg_addr_buf[7], 0x00000000);
-    REG_WRITE(&reg_addr_buf[8], 0x00000000);
-    REG_WRITE(&reg_addr_buf[9], 0x00000000);
-    REG_WRITE(&reg_addr_buf[10], 0x00000000);
-    REG_WRITE(&reg_addr_buf[11], 0x00000000);
-    REG_WRITE(&reg_addr_buf[12], 0x00000000);
-    REG_WRITE(&reg_addr_buf[13], 0x00000000);
-    REG_WRITE(&reg_addr_buf[14], 0x00000000);
-    REG_WRITE(&reg_addr_buf[15], 0x80020000);
-#endif
-}
-
-static inline void nerd_sha_ll_fill_text_block_sha256_inter()
-{
-  uint32_t *reg_addr_buf = (uint32_t *)(SHA_TEXT_BASE);
-
-  DPORT_INTERRUPT_DISABLE();
-  REG_WRITE(&reg_addr_buf[0], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 0 * 4));
-  REG_WRITE(&reg_addr_buf[1], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 1 * 4));
-  REG_WRITE(&reg_addr_buf[2], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 2 * 4));
-  REG_WRITE(&reg_addr_buf[3], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 3 * 4));
-  REG_WRITE(&reg_addr_buf[4], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 4 * 4));
-  REG_WRITE(&reg_addr_buf[5], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 5 * 4));
-  REG_WRITE(&reg_addr_buf[6], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 6 * 4));
-  REG_WRITE(&reg_addr_buf[7], DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 7 * 4));
-  DPORT_INTERRUPT_RESTORE();
-
-  REG_WRITE(&reg_addr_buf[8], 0x00000080);
-  REG_WRITE(&reg_addr_buf[9], 0x00000000);
-  REG_WRITE(&reg_addr_buf[10], 0x00000000);
-  REG_WRITE(&reg_addr_buf[11], 0x00000000);
-  REG_WRITE(&reg_addr_buf[12], 0x00000000);
-  REG_WRITE(&reg_addr_buf[13], 0x00000000);
-  REG_WRITE(&reg_addr_buf[14], 0x00000000);
-  REG_WRITE(&reg_addr_buf[15], 0x00010000);
-}
-
-static inline void nerd_sha_ll_read_digest(void* ptr)
-{
-  DPORT_INTERRUPT_DISABLE();
-  ((uint32_t*)ptr)[0] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 0 * 4);
-  ((uint32_t*)ptr)[1] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 1 * 4);
-  ((uint32_t*)ptr)[2] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 2 * 4);
-  ((uint32_t*)ptr)[3] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 3 * 4);
-  ((uint32_t*)ptr)[4] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 4 * 4);
-  ((uint32_t*)ptr)[5] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 5 * 4);
-  ((uint32_t*)ptr)[6] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 6 * 4);  
-  ((uint32_t*)ptr)[7] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 7 * 4);
-  DPORT_INTERRUPT_RESTORE();
-}
-
-
-static inline bool nerd_sha_ll_read_digest_if(void* ptr)
-{
-  DPORT_INTERRUPT_DISABLE();
-  uint32_t last = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 7 * 4);
-  #if 1
-  if ( (uint16_t)(last >> 16) != 0)
-  {
-    DPORT_INTERRUPT_RESTORE();
-    return false;
-  }
-  #endif
-
-  ((uint32_t*)ptr)[7] = last;
-  ((uint32_t*)ptr)[0] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 0 * 4);
-  ((uint32_t*)ptr)[1] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 1 * 4);
-  ((uint32_t*)ptr)[2] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 2 * 4);
-  ((uint32_t*)ptr)[3] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 3 * 4);
-  ((uint32_t*)ptr)[4] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 4 * 4);
-  ((uint32_t*)ptr)[5] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 5 * 4);
-  ((uint32_t*)ptr)[6] = DPORT_SEQUENCE_REG_READ(SHA_H_BASE + 6 * 4);  
-  DPORT_INTERRUPT_RESTORE();
-  return true;
-}
-
-static inline void nerd_sha_ll_write_digest(void *digest_state)
-{
-    uint32_t *digest_state_words = (uint32_t *)digest_state;
-    uint32_t *reg_addr_buf = (uint32_t *)(SHA_H_BASE);
-
-    REG_WRITE(&reg_addr_buf[0], digest_state_words[0]);
-    REG_WRITE(&reg_addr_buf[1], digest_state_words[1]);
-    REG_WRITE(&reg_addr_buf[2], digest_state_words[2]);
-    REG_WRITE(&reg_addr_buf[3], digest_state_words[3]);
-    REG_WRITE(&reg_addr_buf[4], digest_state_words[4]);
-    REG_WRITE(&reg_addr_buf[5], digest_state_words[5]);
-    REG_WRITE(&reg_addr_buf[6], digest_state_words[6]);
-    REG_WRITE(&reg_addr_buf[7], digest_state_words[7]);
-}
-
 static inline void nerd_sha_hal_wait_idle()
 {
     while (REG_READ(SHA_BUSY_REG))
     {}
+}
+
+static inline void nerd_sha_mem_barrier()
+{
+#if defined(__XTENSA__)
+    asm volatile("memw" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
+// SHA peripheral characterization dev tool: build with -D NERD_SHA_PROBE
+// (see src/ShaTests/nerdSHA_probe_s3.cpp)
+
+// ESP32-S3 SHA latches TEXT when a block starts (verified with NERD_SHA_PROBE), so TEXT
+// for the next block can be written while the engine is busy. Unverified on S2/C3.
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#define NERD_SHA_PIPELINE_TEXT 1
+#else
+#define NERD_SHA_PIPELINE_TEXT 0
+#endif
+
+// HW SHA loop variants, all verified at boot against known answers:
+//   HW_MODE_PLAIN       : write all TEXT words per block, poll BUSY after each block
+//   HW_MODE_PIPE        : prewrite next block's TEXT while the engine is busy (S3 only)
+//   HW_MODE_PIPE_NOPOLL : as PIPE, but skip the BUSY poll after block 2, relying on the
+//                         10 prewrites outlasting the engine; BUSY is sampled once per
+//                         256 nonces to detect a timing violation (S3 only)
+enum
+{
+  HW_MODE_PLAIN = 0,
+  HW_MODE_PIPE = 1,
+  HW_MODE_PIPE_NOPOLL = 2
+};
+enum
+{
+  HW_ST_DONE = 0,
+  HW_ST_HIT = 1,
+  HW_ST_ABORT = 2,
+  HW_ST_TIMING = 3
+};
+static const char *const kHwModeName[3] = {"plain", "pipelined", "pipelined-nopoll"};
+
+// Mines nonces [nonce, nonce + count). Returns how many were processed. Stops early
+// on a candidate (last processed nonce has the 16 zero bits; hash_out holds the raw
+// digest), on job change (kCheckAbort), or on a detected timing violation.
+// Not IRAM_ATTR: runs as fast from cached flash (A/B tested on the S3, same hashrate),
+// and leaves IRAM for the assembly SW kernel.
+template <int kMode, bool kCheckAbort>
+static __attribute__((optimize("O3"), noinline))
+uint32_t hw_mine_range(const uint32_t *mid, const uint32_t *hdr, uint32_t nonce, uint32_t count,
+                       uint8_t job_in_work, uint32_t *hash_out, int *status)
+{
+  // Non-volatile MMIO pointers avoid per-word Xtensa `memw` stalls; explicit
+  // barriers before SHA_CONTINUE/SHA_START and after wait_idle preserve ordering.
+  uint32_t *reg_text = (uint32_t *)(SHA_TEXT_BASE);
+  uint32_t *reg_h = (uint32_t *)(SHA_H_BASE);
+  const uint32_t m0 = mid[0], m1 = mid[1], m2 = mid[2], m3 = mid[3];
+  const uint32_t m4 = mid[4], m5 = mid[5], m6 = mid[6], m7 = mid[7];
+  const uint32_t w0 = hdr[0], w1 = hdr[1], w2 = hdr[2];
+  const bool pipe = (kMode != HW_MODE_PLAIN);
+
+  // Words 9..14 are always 0 in both block 1 (header tail) and block 2 (digest)
+  reg_text[9] = 0;
+  reg_text[10] = 0;
+  reg_text[11] = 0;
+  reg_text[12] = 0;
+  reg_text[13] = 0;
+  reg_text[14] = 0;
+  if (pipe)
+  {
+    // Block 1 TEXT for the first nonce; later nonces are prewritten while block 2 runs
+    reg_text[0] = w0;
+    reg_text[1] = w1;
+    reg_text[2] = w2;
+    reg_text[3] = nonce;
+    reg_text[4] = 0x00000080u;
+    reg_text[5] = 0;
+    reg_text[6] = 0;
+    reg_text[7] = 0;
+    reg_text[8] = 0;
+    reg_text[15] = 0x80020000u;
+  }
+
+  const uint32_t nend = nonce + count;
+  for (uint32_t n = nonce; n != nend; ++n)
+  {
+    reg_h[0] = m0;
+    reg_h[1] = m1;
+    reg_h[2] = m2;
+    reg_h[3] = m3;
+    reg_h[4] = m4;
+    reg_h[5] = m5;
+    reg_h[6] = m6;
+    reg_h[7] = m7;
+    if (!pipe)
+    {
+      reg_text[0] = w0;
+      reg_text[1] = w1;
+      reg_text[2] = w2;
+      reg_text[3] = n;
+      reg_text[4] = 0x00000080u;
+      reg_text[5] = 0;
+      reg_text[6] = 0;
+      reg_text[7] = 0;
+      reg_text[8] = 0;
+      reg_text[15] = 0x80020000u;
+    }
+    nerd_sha_mem_barrier();
+    REG_WRITE(SHA_CONTINUE_REG, 1);
+    asm volatile("" ::: "memory");
+    if (pipe)
+    {
+      // TEXT is latched at start: write block 2 padding while block 1 runs
+      reg_text[8] = 0x00000080u;
+      reg_text[15] = 0x00010000u;
+    }
+
+    // Overlap job-abort check with block 1 hardware execution
+    if (kCheckAbort && unlikely((uint8_t)(n & 0xFF) == 0 && s_working_current_job_id != job_in_work))
+    {
+      nerd_sha_hal_wait_idle();
+      *status = HW_ST_ABORT;
+      return n - nonce;
+    }
+
+    nerd_sha_hal_wait_idle();
+    asm volatile("" ::: "memory");
+
+    // Batch-read intermediate digest without per-word memw stalls
+    uint32_t h0 = reg_h[0];
+    uint32_t h1 = reg_h[1];
+    uint32_t h2 = reg_h[2];
+    uint32_t h3 = reg_h[3];
+    uint32_t h4 = reg_h[4];
+    uint32_t h5 = reg_h[5];
+    uint32_t h6 = reg_h[6];
+    uint32_t h7 = reg_h[7];
+
+    reg_text[0] = h0;
+    reg_text[1] = h1;
+    reg_text[2] = h2;
+    reg_text[3] = h3;
+    reg_text[4] = h4;
+    reg_text[5] = h5;
+    reg_text[6] = h6;
+    reg_text[7] = h7;
+    if (!pipe)
+    {
+      reg_text[8] = 0x00000080u;
+      reg_text[15] = 0x00010000u;
+    }
+    nerd_sha_mem_barrier();
+    REG_WRITE(SHA_START_REG, 1);
+    asm volatile("" ::: "memory");
+    if (pipe)
+    {
+      // Prewrite next nonce's block 1 TEXT while block 2 runs
+      reg_text[0] = w0;
+      reg_text[1] = w1;
+      reg_text[2] = w2;
+      reg_text[3] = n + 1;
+      reg_text[4] = 0x00000080u;
+      reg_text[5] = 0;
+      reg_text[6] = 0;
+      reg_text[7] = 0;
+      reg_text[8] = 0;
+      reg_text[15] = 0x80020000u;
+    }
+
+    if (kMode == HW_MODE_PIPE_NOPOLL)
+    {
+      // memw drains the 10 prewrites, which take longer than block 2 computes
+      nerd_sha_mem_barrier();
+      if (unlikely((uint8_t)(n & 0xFF) == 0x80) && REG_READ(SHA_BUSY_REG))
+      {
+        nerd_sha_hal_wait_idle();
+        *status = HW_ST_TIMING;
+        return n - nonce + 1;
+      }
+    }
+    else
+    {
+      nerd_sha_hal_wait_idle();
+    }
+    asm volatile("" ::: "memory");
+
+    uint32_t last = reg_h[7];
+    if (unlikely((uint16_t)(last >> 16) == 0))
+    {
+      hash_out[7] = last;
+      hash_out[0] = reg_h[0];
+      hash_out[1] = reg_h[1];
+      hash_out[2] = reg_h[2];
+      hash_out[3] = reg_h[3];
+      hash_out[4] = reg_h[4];
+      hash_out[5] = reg_h[5];
+      hash_out[6] = reg_h[6];
+      *status = HW_ST_HIT;
+      return n - nonce + 1;
+    }
+  }
+  *status = HW_ST_DONE;
+  return count;
+}
+
+static uint32_t hw_mine_dispatch(int mode, bool check_abort, const uint32_t *mid, const uint32_t *hdr,
+                                 uint32_t nonce, uint32_t count, uint8_t job_in_work,
+                                 uint32_t *hash_out, int *status)
+{
+  if (check_abort)
+  {
+#if NERD_SHA_PIPELINE_TEXT
+    if (mode == HW_MODE_PIPE_NOPOLL)
+      return hw_mine_range<HW_MODE_PIPE_NOPOLL, true>(mid, hdr, nonce, count, job_in_work, hash_out, status);
+    if (mode == HW_MODE_PIPE)
+      return hw_mine_range<HW_MODE_PIPE, true>(mid, hdr, nonce, count, job_in_work, hash_out, status);
+#endif
+    return hw_mine_range<HW_MODE_PLAIN, true>(mid, hdr, nonce, count, job_in_work, hash_out, status);
+  }
+#if NERD_SHA_PIPELINE_TEXT
+  if (mode == HW_MODE_PIPE_NOPOLL)
+    return hw_mine_range<HW_MODE_PIPE_NOPOLL, false>(mid, hdr, nonce, count, job_in_work, hash_out, status);
+  if (mode == HW_MODE_PIPE)
+    return hw_mine_range<HW_MODE_PIPE, false>(mid, hdr, nonce, count, job_in_work, hash_out, status);
+#endif
+  return hw_mine_range<HW_MODE_PLAIN, false>(mid, hdr, nonce, count, job_in_work, hash_out, status);
+}
+
+// Software recheck of a HW candidate with the independent C SHA-256 path.
+static bool hw_candidate_confirmed(const uint32_t *sw_mid, const uint32_t *bake, uint32_t nonce, const uint8_t *hw_hash)
+{
+  uint8_t sw_hash[32];
+  if (!nerd_sha256d_baked_nonce(sw_mid, nonce, bake, sw_hash))
+    return false;
+  return memcmp(sw_hash, hw_hash, 32) == 0;
+}
+
+// Runs one HW mode over the KAT range; true if it finds exactly the expected
+// candidates and each one matches software.
+static bool hw_selftest(const KatJob &k, int mode, uint32_t *cycles_per_nonce)
+{
+  uint32_t hash[8];
+  size_t found = 0;
+  bool ok = true;
+  uint32_t n = kKatFirst;
+  const uint32_t last = kKatFirst + kKatCount;
+
+  esp_sha_acquire_hardware();
+  REG_WRITE(SHA_MODE_REG, SHA2_256);
+  uint32_t t0 = ESP.getCycleCount();
+  while (n != last && ok)
+  {
+    int st = HW_ST_DONE;
+    n += hw_mine_dispatch(mode, false, k.hw_mid, k.hdr, n, last - n, 0, hash, &st);
+    if (st == HW_ST_HIT)
+    {
+      uint32_t cand = n - 1;
+      if (found >= sizeof(kKatNonces) / sizeof(kKatNonces[0]) || kKatNonces[found] != cand ||
+          !hw_candidate_confirmed(k.sw_mid, k.bake, cand, (const uint8_t *)hash) ||
+          (found == 0 && memcmp(hash, kKatHash0, 32) != 0))
+        ok = false;
+      found++;
+    }
+    else if (st == HW_ST_TIMING)
+      ok = false;
+  }
+  uint32_t cycles = ESP.getCycleCount() - t0;
+  esp_sha_release_hardware();
+  *cycles_per_nonce = cycles / kKatCount;
+  return ok && found == sizeof(kKatNonces) / sizeof(kKatNonces[0]);
+}
+
+static int s_hw_mode = HW_MODE_PLAIN;
+
+static void hw_select_mode()
+{
+  KatJob k;
+  kat_prepare(k);
+
+#if NERD_SHA_PIPELINE_TEXT
+  static const int kOrder[] = {HW_MODE_PIPE_NOPOLL, HW_MODE_PIPE, HW_MODE_PLAIN};
+#else
+  static const int kOrder[] = {HW_MODE_PLAIN};
+#endif
+  for (int mode : kOrder)
+  {
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+      uint32_t cpn = 0;
+      bool ok = hw_selftest(k, mode, &cpn);
+      esp_task_wdt_reset();
+      Serial.printf("[SELFTEST] HW %s: %s (%u cycles/nonce)\n", kHwModeName[mode], ok ? "pass" : "FAIL", cpn);
+      if (ok)
+      {
+        s_hw_mode = mode;
+        return;
+      }
+    }
+  }
+  s_hw_mode = HW_MODE_PLAIN;
+  Serial.println("[SELFTEST] all HW modes failed, using plain loop");
+}
+
+static void hw_degrade(const char *why)
+{
+  if (s_hw_mode == HW_MODE_PLAIN)
+    return;
+  int next = s_hw_mode - 1;
+  Serial.printf("[HW] %s: %s -> %s\n", why, kHwModeName[s_hw_mode], kHwModeName[next]);
+  s_hw_mode = next;
 }
 
 //#define VALIDATION
@@ -905,109 +1126,80 @@ void minerWorkerHw(void * task_id)
 {
   unsigned int miner_id = (uint32_t)task_id;
   Serial.printf("[MINER] %d Started minerWorkerHw Task!\n", miner_id);
+  hw_select_mode();
 
-  std::shared_ptr<JobRequest> job;
-  std::shared_ptr<JobResult> result;
-  uint8_t interResult[64];
-  uint8_t hash[32];
-  uint8_t digest_mid[32];
-  uint8_t sha_buffer[64];
-  uint32_t wdt_counter = 0;
-
-#ifdef VALIDATION
-  uint8_t doubleHash[32];
-  uint32_t diget_mid[8];
+  uint32_t hash[8];
+  uint32_t hw_mid[8];
+  uint32_t sw_mid[8];
   uint32_t bake[16];
-#endif
+  uint32_t sha_hdr[3];
+  uint32_t wdt_counter = 0;
+  // Candidate-rate monitor: expect 1 candidate per 65536 nonces (256 per window)
+  uint32_t win_nonces = 0, win_cands = 0, win_bad = 0;
+  const uint32_t kWindow = 1u << 24;
 
   while (1)
   {
+    uint32_t jid = s_active_job_id.load(std::memory_order_acquire);
+    if (jid != 0xFFFFFFFFu)
     {
-      std::lock_guard<std::mutex> lock(s_job_mutex);
-      if (result)
-      {
-        if (s_job_result_list.size() < 16)
-          s_job_result_list.push_back(result);
-        result.reset();
-      }
-      if (!s_job_request_list_hw.empty())
-      {
-        job = s_job_request_list_hw.front();
-        s_job_request_list_hw.pop_front();
-      } else
-        job.reset();
-    }
-    if (job)
-    {
-      result = std::make_shared<JobResult>();
-      result->id = job->id;
-      result->nonce = 0xFFFFFFFF;
-      result->nonce_count = job->nonce_count;
-      result->difficulty = job->difficulty;
-      uint8_t job_in_work = job->id & 0xFF;
-      memcpy(digest_mid, job->midstate, sizeof(digest_mid));
-      memcpy(sha_buffer, job->sha_buffer+64, sizeof(sha_buffer));
-#ifdef VALIDATION
-      nerd_mids(diget_mid, job->sha_buffer);
-      nerd_sha256_bake(diget_mid, job->sha_buffer+64, bake);
-#endif
+      SharedJob &slot = s_jobs[jid & 3];
+      uint32_t nonce_start = slot.nonce_cursor.fetch_add(NONCE_PER_JOB_HW, std::memory_order_relaxed);
+      memcpy(hw_mid, slot.hw_midstate, sizeof(hw_mid));
+      memcpy(sw_mid, slot.sw_midstate, sizeof(sw_mid));
+      memcpy(bake, slot.bake, sizeof(bake));
+      memcpy(sha_hdr, slot.sha_buffer + 64, sizeof(sha_hdr));
+      if (s_active_job_id.load(std::memory_order_acquire) != jid)
+        continue;
+
+      uint8_t job_in_work = jid & 0xFF;
+      uint32_t n = nonce_start;
+      uint32_t left = NONCE_PER_JOB_HW;
 
       esp_sha_acquire_hardware();
       REG_WRITE(SHA_MODE_REG, SHA2_256);
-      uint32_t nend = job->nonce_start + job->nonce_count;
-      for (uint32_t n = job->nonce_start; n < nend; ++n)
+      while (left)
       {
-        //nerd_sha_hal_wait_idle();
-        nerd_sha_ll_write_digest(digest_mid);
-        //nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256(sha_buffer, n);
-        //sha_ll_continue_block(SHA2_256);
-        REG_WRITE(SHA_CONTINUE_REG, 1);
-        
-        sha_ll_load(SHA2_256);
-        nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256_inter();
-        //sha_ll_start_block(SHA2_256);
-        REG_WRITE(SHA_START_REG, 1);
-        sha_ll_load(SHA2_256);
-        nerd_sha_hal_wait_idle();
-        if (nerd_sha_ll_read_digest_if(hash))
+        int st = HW_ST_DONE;
+        uint32_t got = hw_mine_dispatch(s_hw_mode, true, hw_mid, sha_hdr, n, left, job_in_work, hash, &st);
+        n += got;
+        left -= got;
+        if (st == HW_ST_HIT)
         {
-          //Serial.printf("Hw 16bit Share, nonce=0x%X\n", n);
-#ifdef VALIDATION
-          //Validation
-          ((uint32_t*)(job->sha_buffer+64+12))[0] = n;
-          nerd_sha256d_baked(diget_mid, job->sha_buffer+64, bake, doubleHash);
-          for (int i = 0; i < 32; ++i)
+          uint32_t cand = n - 1;
+          win_cands++;
+          if (unlikely(!hw_candidate_confirmed(sw_mid, bake, cand, (const uint8_t *)hash)))
           {
-            if (hash[i] != doubleHash[i])
-            {
-              Serial.println("***HW sha256 esp32s3 bug detected***");
-              break;
-            }
+            win_bad++;
+            hw_degrade("candidate failed SW recheck");
+            continue;
           }
-#endif
-          //~5 per second
-          double diff_hash = diff_from_target(hash);
-          if (diff_hash > result->difficulty)
-          {
-            if (isSha256Valid(hash))
-            {
-              result->difficulty = diff_hash;
-              result->nonce = n;
-              memcpy(result->hash, hash, sizeof(hash));
-            }
-          }
+          // Report every share above the target, not just the best per chunk
+          double diff_hash = diff_from_target((uint8_t *)hash);
+          if (diff_hash > slot.difficulty)
+            SharePush(jid, cand, diff_hash, (const uint8_t *)hash);
         }
-        if (
-             (uint8_t)(n & 0xFF) == 0 &&
-             s_working_current_job_id != job_in_work)
-        {
-          result->nonce_count = n-job->nonce_start+1;
+        else if (st == HW_ST_TIMING)
+          hw_degrade("BUSY still set after prewrites");
+        else if (st == HW_ST_ABORT)
           break;
-        }
       }
       esp_sha_release_hardware();
+
+      uint32_t done = NONCE_PER_JOB_HW - left;
+      if (done > 0)
+        s_pending_hashes.fetch_add(done, std::memory_order_relaxed);
+
+      win_nonces += done;
+      if (win_nonces >= kWindow)
+      {
+        Serial.printf("[HW] %s: %u candidates in %u nonces (expect ~%u), %u failed recheck\n",
+                      kHwModeName[s_hw_mode], win_cands, win_nonces, win_nonces >> 16, win_bad);
+        // Too few candidates means digests are read too early (Poisson(256) < 128 is ~1e-17)
+        if (win_cands < (win_nonces >> 17))
+          hw_degrade("candidate rate too low");
+        win_nonces = win_cands = win_bad = 0;
+      }
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
 
@@ -1156,57 +1348,36 @@ void minerWorkerHw(void * task_id)
   unsigned int miner_id = (uint32_t)task_id;
   Serial.printf("[MINER] %d Started minerWorkerHwEsp32D Task!\n", miner_id);
 
-  std::shared_ptr<JobRequest> job;
-  std::shared_ptr<JobResult> result;
   uint8_t hash[32];
   uint8_t sha_buffer[128];
 
   while (1)
   {
+    uint32_t jid = s_active_job_id.load(std::memory_order_acquire);
+    if (jid != 0xFFFFFFFFu)
     {
-      std::lock_guard<std::mutex> lock(s_job_mutex);
-      if (result)
-      {
-        if (s_job_result_list.size() < 16)
-          s_job_result_list.push_back(result);
-        result.reset();
-      }
-      if (!s_job_request_list_hw.empty())
-      {
-        job = s_job_request_list_hw.front();
-        s_job_request_list_hw.pop_front();
-      } else
-        job.reset();
-    }
-    if (job)
-    {
-      result = std::make_shared<JobResult>();
-      result->id = job->id;
-      result->nonce = 0xFFFFFFFF;
-      result->nonce_count = job->nonce_count;
-      result->difficulty = job->difficulty;
-      uint8_t job_in_work = job->id & 0xFF;
-      memcpy(sha_buffer, job->sha_buffer, 80);
+      SharedJob &slot = s_jobs[jid & 3];
+      uint32_t nonce_start = slot.nonce_cursor.fetch_add(NONCE_PER_JOB_HW, std::memory_order_relaxed);
+      memcpy(sha_buffer, slot.sha_buffer_swap, 80);
+      if (s_active_job_id.load(std::memory_order_acquire) != jid)
+        continue;
+
+      uint8_t job_in_work = jid & 0xFF;
+      uint32_t done = NONCE_PER_JOB_HW;
 
       esp_sha_lock_engine(SHA2_256);
-      for (uint32_t n = 0; n < job->nonce_count; ++n)
+      for (uint32_t n = 0; n < NONCE_PER_JOB_HW; ++n)
       {
-        //((uint32_t*)(sha_buffer+64+12))[0] = __builtin_bswap32(job->nonce_start+n);
-
-        //sha_hal_hash_block(SHA2_256, s_test_buffer, 64/4, true);
-        //nerd_sha_hal_wait_idle();
         nerd_sha_ll_fill_text_block_sha256(sha_buffer);
         sha_ll_start_block(SHA2_256);
 
-        //sha_hal_hash_block(SHA2_256, s_test_buffer+64, 64/4, false);
         nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256_upper(sha_buffer+64, job->nonce_start+n);
+        nerd_sha_ll_fill_text_block_sha256_upper(sha_buffer+64, nonce_start+n);
         sha_ll_continue_block(SHA2_256);
 
         nerd_sha_hal_wait_idle();
         sha_ll_load(SHA2_256);
 
-        //sha_hal_hash_block(SHA2_256, interResult, 64/4, true);
         nerd_sha_hal_wait_idle();
         nerd_sha_ll_fill_text_block_sha256_double();
         sha_ll_start_block(SHA2_256);
@@ -1215,27 +1386,23 @@ void minerWorkerHw(void * task_id)
         sha_ll_load(SHA2_256);
         if (nerd_sha_ll_read_digest_swap_if(hash))
         {
-          //~5 per second
+          // Report every share above the target, not just the best per chunk
           double diff_hash = diff_from_target(hash);
-          if (diff_hash > result->difficulty)
-          {
-            if (isSha256Valid(hash))
-            {
-              result->difficulty = diff_hash;
-              result->nonce = job->nonce_start+n;
-              memcpy(result->hash, hash, sizeof(hash));
-            }
-          }
+          if (diff_hash > slot.difficulty && isSha256Valid(hash))
+            SharePush(jid, nonce_start + n, diff_hash, hash);
         }
         if (
              (uint8_t)(n & 0xFF) == 0 &&
              s_working_current_job_id != job_in_work)
         {
-          result->nonce_count = n+1;
+          done = n+1;
           break;
         }
       }
       esp_sha_unlock_engine(SHA2_256);
+
+      if (done > 0)
+        s_pending_hashes.fetch_add(done, std::memory_order_relaxed);
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
 
