@@ -218,6 +218,7 @@ void loop() {
   touchHandler.isTouched();
 #endif
   wifiManagerProcess(); // avoid delays() in loop when non-blocking and other long running code
+  serialConsoleProcess();
 
   vTaskDelay(50 / portTICK_PERIOD_MS);
 }

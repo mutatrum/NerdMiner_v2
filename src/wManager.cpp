@@ -128,6 +128,76 @@ void reset_configuration()
     ESP.restart();
 }
 
+// Survives a software restart (not a power cycle): asks the next boot to open the
+// config portal with the current settings, like holding button 2 at boot.
+static RTC_NOINIT_ATTR uint32_t s_force_portal_magic;
+static const uint32_t kForcePortalMagic = 0x504F5254;
+
+static void handleConsoleLine(char *line)
+{
+    if (strncmp(line, "wifi ", 5) == 0)
+    {
+        // wifi <ssid> [password]  (SSID without spaces; password is the rest of the line)
+        char *ssid = line + 5;
+        char *pass = strchr(ssid, ' ');
+        if (pass)
+            *pass++ = 0;
+        else
+            pass = (char *)"";
+        if (!*ssid)
+        {
+            Serial.println("usage: wifi <ssid> [password]");
+            return;
+        }
+        Serial.printf("Console: saving Wi-Fi network '%s' and restarting\n", ssid);
+        WiFi.persistent(true);
+        WiFi.disconnect(false, false);
+        WiFi.begin(ssid, pass); // stores the credentials in NVS
+        delay(500);
+        ESP.restart();
+    }
+    else if (strcmp(line, "portal") == 0)
+    {
+        Serial.println("Console: restarting into the config portal");
+        s_force_portal_magic = kForcePortalMagic;
+        delay(100);
+        ESP.restart();
+    }
+    else if (strcmp(line, "status") == 0)
+    {
+        Serial.printf("Console: Wi-Fi '%s' %s, RSSI %d dBm, IP %s\n", WiFi.SSID().c_str(),
+                      WiFi.status() == WL_CONNECTED ? "connected" : "not connected",
+                      WiFi.RSSI(), WiFi.localIP().toString().c_str());
+    }
+    else
+    {
+        Serial.println("Console commands: wifi <ssid> [password] | portal | status");
+    }
+}
+
+// Line-based serial console, polled from loop()
+void serialConsoleProcess()
+{
+    static char line[128];
+    static size_t len = 0;
+    while (Serial.available() > 0)
+    {
+        int c = Serial.read();
+        if (c < 0)
+            break;
+        if (c == '\r' || c == '\n')
+        {
+            if (len == 0)
+                continue;
+            line[len] = 0;
+            len = 0;
+            handleConsoleLine(line);
+        }
+        else if (len < sizeof(line) - 1)
+            line[len++] = (char)c;
+    }
+}
+
 void init_WifiManager()
 {
 #ifdef MONITOR_SPEED
@@ -158,6 +228,13 @@ void init_WifiManager()
         wm.setBreakAfterConfig(true); //Set to detect config edition and save
     }
 #endif
+    if (s_force_portal_magic == kForcePortalMagic)
+    {
+        s_force_portal_magic = 0;
+        Serial.println(F("Console requested config mode"));
+        forceConfig = true;
+        wm.setBreakAfterConfig(true);
+    }
     // Explicitly set WiFi mode
     WiFi.mode(WIFI_STA);
 

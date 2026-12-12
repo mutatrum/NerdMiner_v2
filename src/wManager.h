@@ -4,5 +4,6 @@
 void init_WifiManager();
 void wifiManagerProcess();
 void reset_configuration();
+void serialConsoleProcess();
 
 #endif // _WMANAGER_H
