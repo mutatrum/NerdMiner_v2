@@ -111,6 +111,11 @@ void setup()
 
   /******** INIT NERDMINER ************/
   Serial.println("NerdMiner v2 starting......");
+#if defined(NERD_SHA_PROBE) && defined(CONFIG_IDF_TARGET_ESP32S3)
+  delay(2500);
+  extern void nerd_sha_probe();
+  nerd_sha_probe();
+#endif
 
   /******** INIT DISPLAY ************/
   initDisplay();
