@@ -118,6 +118,15 @@ Note: when BTC address of your selected wallet is not provided, mining will not 
    - If you are using public-pool.io and you want to set a custom name to your worker you can append a string with format _.yourworkername_ to the address
 
 
+#### Serial console (USB, 115200 baud)
+
+While the miner is running, you can also manage Wi-Fi over USB serial without holding buttons:
+
+- `wifi <ssid> [password]`: save new Wi-Fi credentials (SSID without spaces; everything after the first space is the password) and restart.
+- `portal`: restart directly into the `NerdMinerAP` configuration portal while keeping your existing pool and wallet settings.
+- `status`: print the current SSID, connection state, RSSI, and IP address.
+
+
 #### SD card (if available)
 
 1. Format a SD card using Fat32.
@@ -219,6 +228,15 @@ With the USB-C port to the right:
 - Current project works with ESP32-S3 and ESP32-wroom.
 - Partition squeme should be build as huge app
 - All libraries needed shown on platform.ini
+
+### ESP32-S3 performance optimizations
+
+On ESP32-S3 boards (measured at ~372 to 376 KH/s on a LilyGO T-Display S3, up from ~251 KH/s), this branch adds:
+
+- **Pipelined hardware SHA-256 (Core 0):** overlaps next-block `SHA_TEXT` register writes with engine execution (~735 to 737 cycles/nonce), guarded by a boot known-answer self-test, per-candidate software recheck, and automatic fallback to a safer loop if any mismatch or timing fault occurs.
+- **Hand-tuned Xtensa LX7 software SHA-256d (Core 1):** `src/ShaTests/nerdSHA256_xtensa.S` keeps the full SHA state in registers with zero spills, midstate-baked rounds 0..3, and Pass 2 round-60 early exit (self-tested at boot with C fallback).
+- **Lock-free job handoff and non-blocking USB-CDC:** replaces mutex/heap job lists with a 4-slot `SharedJob` table reporting all shares above pool difficulty, pins workers to Core 0 / Core 1, sets `Serial.setTxTimeoutMs(0)` so disconnected USB serial never stalls mining, and uses 1 Hz partial TFT updates with fixed-cell hashrate rendering on the T-Display S3.
+- **SHA/GDMA characterization probe (dev tool):** build with `PLATFORMIO_BUILD_FLAGS=-DNERD_SHA_PROBE` (`src/ShaTests/nerdSHA_probe_s3.cpp`) to run a one-shot boot benchmark of engine latency, MMIO costs, `TEXT`/`H` latching, and GDMA vs CPU-register loops (compiled out of normal builds).
 
 ### Job done
 
